@@ -53,6 +53,8 @@
 #define MSG_LINE_COUNTERS_NE	0x0A03
 #define MSG_LINE_COUNTERS_FE	0x0A05
 #define MSG_CHAN_COUNTERS_NE	0x0A09
+#define MSG_RTX_COUNTERS_US	0x0A2D	/* retransmission, upstream */
+#define MSG_RTX_COUNTERS_DS	0x0A2F	/* retransmission, downstream */
 #define MSG_CHAN_COUNTERS_FE	0x0A0B
 #define MSG_SELECTED_PROFILE	0x03CD
 #define MSG_TEST_PARAMS_EVT	0x035B	/* event: values measured by the other end */
@@ -617,6 +619,72 @@ static const char *profile_name(void)
 	return NULL;
 }
 
+/*
+ * Retransmission counters (G.998.4). The firmware counts them for each
+ * direction and in intervals of 3276.8 s. In the answer the words 0-1 are
+ * the time within the running interval in 0.1 s, 2-3 the retransmitted,
+ * 4-5 the corrected and 6-7 the uncorrected DTUs of the running interval,
+ * 10-15 the same three of the interval before. Which message is which
+ * direction was found on a line: its uncorrected DTUs go up together with
+ * the code violations of that end.
+ *
+ * The sum since the line came up is kept here: the interval before is added
+ * when a new one has begun. What was counted before showtime is left out.
+ */
+#define RTX_PERIOD	30	/* seconds between two readings; far below an interval */
+
+static struct rtx {
+	unsigned long long done[3];	/* intervals that are over */
+	unsigned cur[3], base[3];	/* running interval; what it had at showtime */
+	unsigned ts;
+	int valid;
+} rtx[2];				/* 0 downstream, 1 upstream */
+static double t_rtx;
+
+static void rtx_forget(void)
+{
+	memset(rtx, 0, sizeof(rtx));
+	t_rtx = 0;
+}
+
+static void rtx_take(struct rtx *r, const unsigned short *a)
+{
+	unsigned ts = a[0] | (unsigned)a[1] << 16, k, v;
+
+	for (k = 0; k < 3; k++) {
+		if (r->valid && ts < r->ts) {
+			/* a new interval: the last one is complete in 10-15 */
+			v = a[10 + 2 * k] | (unsigned)a[11 + 2 * k] << 16;
+			r->done[k] += v > r->base[k] ? v - r->base[k] : 0;
+			r->base[k] = 0;
+		}
+		r->cur[k] = a[2 + 2 * k] | (unsigned)a[3 + 2 * k] << 16;
+		if (!r->valid)
+			r->base[k] = r->cur[k];
+	}
+	r->ts = ts;
+	r->valid = 1;
+}
+
+static unsigned long long rtx_sum(const struct rtx *r, unsigned k)
+{
+	return r->done[k] + (r->cur[k] > r->base[k] ? r->cur[k] - r->base[k] : 0);
+}
+
+static void rtx_poll(void)
+{
+	static const unsigned short id[2] = { MSG_RTX_COUNTERS_DS, MSG_RTX_COUNTERS_US };
+	unsigned short req = 0x0024, a[MAX_WORDS];
+	unsigned d;
+
+	if (t_rtx && now() - t_rtx < RTX_PERIOD)
+		return;
+	t_rtx = now();
+	for (d = 0; d < 2; d++)
+		if (msg_send(id[d], &req, 1, a) >= 32)
+			rtx_take(&rtx[d], a);
+}
+
 static void json_dir(FILE *f, const char *name, const struct dir_status *d)
 {
 	/* rates in bit/s; a 64 bit product, and no "0000" for a rate of 0 */
@@ -631,13 +699,25 @@ static void json_dir(FILE *f, const char *name, const struct dir_status *d)
 	fputs("},", f);
 }
 
-static void json_err(FILE *f, const char *name, const struct dir_status *d, int last)
+/* far: 0 for this end (it receives downstream), 1 for the other end */
+static void json_err(FILE *f, const char *name, const struct dir_status *d, int far, int last)
 {
+	const struct rtx *rx = &rtx[far], *tx = &rtx[!far];
+
 	fprintf(f, "\"%s\":{\"es\":%u,\"ses\":%u,\"loss\":%u,\"uas\":%u,\"fecs\":%u,"
 		"\"cv_c\":%u,\"fec_c\":%u",
 		name, d->es, d->ses, d->loss, d->uas, d->fecs, d->cv, d->fec);
 	if (d->dp_zero)
 		fputs(",\"hec\":0,\"ibe\":0,\"crc_p\":0,\"crcp_p\":0,\"cv_p\":0,\"cvp_p\":0", f);
+	/* as the other DSL drivers of OpenWrt give them: what an end has
+	 * received and corrected or not, and what it has sent again, which
+	 * is counted with the direction it sends in
+	 */
+	if (rx->valid)
+		fprintf(f, ",\"rx_corrupted\":%llu,\"rx_uncorrected_protected\":%llu,\"rx_corrected\":%llu",
+			rtx_sum(rx, 1) + rtx_sum(rx, 2), rtx_sum(rx, 2), rtx_sum(rx, 1));
+	if (tx->valid)
+		fprintf(f, ",\"tx_retransmitted\":%llu", rtx_sum(tx, 0));
 	fprintf(f, "}%s", last ? "" : ",");
 }
 
@@ -764,6 +844,7 @@ static void write_status(void)
 
 		read_dir(&ds, 1);
 		read_dir(&us, 0);
+		rtx_poll();
 		if (p)
 			fprintf(f, ",\"standard\":\"G.993.2\",\"profile\":\"%s\","
 				"\"mode\":\"G.993.2 (VDSL2, Profile %s)\"", p, p);
@@ -771,8 +852,8 @@ static void write_status(void)
 		json_dir(f, "downstream", &ds);
 		json_dir(f, "upstream", &us);
 		fputs("\"errors\":{", f);
-		json_err(f, "near", &ds, 0);
-		json_err(f, "far", &us, 1);
+		json_err(f, "near", &ds, 0, 0);
+		json_err(f, "far", &us, 1, 1);
 		fputs("}", f);
 		json_olr(f);
 		json_raw(f);
@@ -809,6 +890,7 @@ static void showtime_enter(void)
 	msg_send(MSG_TX_ERROR_CONTROL, txerr, 6, NULL);
 	msg_send(MSG_TEST_PARAMS_REQUEST, tparm, 1, NULL);
 	t_showtime = now();
+	rtx_forget();
 	t_snr_req = now() + SNR_FIRST - SNR_AGAIN;
 	us_retry = 1;
 	n_showtime++;
