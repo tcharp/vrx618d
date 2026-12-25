@@ -292,6 +292,37 @@ static void print_bands(const char *dir, const struct bands *b)
 	printf("]}");
 }
 
+/* Pilot tones. They come from a message that only some firmware has (seen
+ * with 12.9.1.2.1.6: 0x03FD, a status block that begins with the words 5641
+ * AA4D and carries up to eight tones from word 9 on). A firmware without it
+ * answers with an error at once (seen: return code FFFF for an unknown
+ * message) or with something else. Then there are no pilot tones in the
+ * output, which is how it was before.
+ */
+#define MSG_VENDOR_STATUS	0x03FD
+#define VENDOR_STATUS_BYTES	0x50
+#define PILOT_FIRST		9
+#define PILOT_MAX		8
+
+static void print_pilot_tones(unsigned tones)
+{
+	unsigned short a[MAX_WORDS];
+	int n, i, any = 0;
+
+	n = msg(MSG_VENDOR_STATUS, 0, VENDOR_STATUS_BYTES, a);
+	if (n < (PILOT_FIRST + PILOT_MAX) * 2 || n > VENDOR_STATUS_BYTES ||
+	    a[0] != 0x5641 || a[1] != 0xAA4D)
+		return;
+	for (i = PILOT_FIRST; i < PILOT_FIRST + PILOT_MAX; i++) {
+		if (!a[i] || a[i] >= tones)
+			continue;
+		printf("%s%u", any ? "," : ",\"pilot_tones\":[", a[i]);
+		any = 1;
+	}
+	if (any)
+		putchar(']');
+}
+
 static int statistics(void)
 {
 	struct bands ds, us;
@@ -332,7 +363,9 @@ static int statistics(void)
 	print_bands("downstream", &ds);
 	putchar(',');
 	print_bands("upstream", &us);
-	printf("}}\n");
+	putchar('}');
+	print_pilot_tones(tones);
+	printf("}\n");
 	return 0;
 }
 
