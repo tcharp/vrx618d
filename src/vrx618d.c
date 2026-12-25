@@ -519,6 +519,8 @@ static void read_fw_version(void)
 struct dir_status {
 	unsigned net_rate, act_rate;	/* kbit/s */
 	unsigned inp;			/* 0.1 symbols */
+	unsigned delay;			/* as the firmware gives it */
+	int retx;			/* retransmission is in use */
 	int latn, satn, snr, actatp;	/* 0.1 dB, 0.1 dBm */
 	unsigned attndr;		/* bit/s */
 	unsigned fecs, es, ses, loss, uas, cv, fec;
@@ -543,7 +545,14 @@ static void read_dir(struct dir_status *d, int downstream)
 	if (msg_send(downstream ? MSG_BEARER_STATUS_DS : MSG_BEARER_STATUS_US, req, 1, a) >= 12) {
 		d->net_rate = u32(a, 0);
 		d->act_rate = u32(a, 2);
+		d->delay = a[4];
 		d->inp = a[5];
+		/* This is the status of the bearer channel with retransmission
+		 * (G.998.4): the expected throughput, the delay and the impulse
+		 * noise protection of the retransmission function. With a rate
+		 * in it retransmission is in use. Without one nothing is said.
+		 */
+		d->retx = d->net_rate != 0;
 	}
 	req[0] = 0x002A;
 	if (msg_send(downstream ? MSG_LINE_STATUS_DS : MSG_LINE_STATUS_US, req, 1, a) >= 16) {
@@ -694,6 +703,9 @@ static void json_dir(FILE *f, const char *name, const struct dir_status *d)
 		d->snr / 10.0, d->actatp / 10.0, d->attndr);
 	if (d->mineftr)
 		fprintf(f, ",\"mineftr\":%llu", d->mineftr * 1000ULL);
+	if (d->retx)
+		/* microseconds, from units of 0.01 ms as with the VRX518 */
+		fprintf(f, ",\"retx\":true,\"interleave_delay\":%u", d->delay * 10);
 	if (d->bitswap)
 		fputs(",\"bitswap\":true", f);
 	fputs("},", f);
