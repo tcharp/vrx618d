@@ -222,15 +222,195 @@ static int msg_send(unsigned id, const unsigned short *wr, unsigned nwords, unsi
 	return a.ackmsg.paylsize_byte;
 }
 
-static int send_table(const char *name, const struct vrx618_msg *t, unsigned n)
+/*
+ * Settings of the line, named as in the section "dsl" of /etc/config/network
+ * of the other DSL drivers of OpenWrt. One that is not given leaves the
+ * message of the tables as it is, so without any of them the firmware gets
+ * what it got before there were settings.
+ *
+ * The messages and their fields are those of the open header
+ * lib_dsl_orion_msg_hmh_host_messages.h, which standards and tones belong
+ * to a value is taken from the script dsl_control of the VRX518.
+ */
+static const char *opt_annex, *opt_tone, *opt_line_mode, *opt_xfer_mode;
+static int opt_snr_offset;
+
+#define MSG_MULTIMODE_PRIO	0x8501	/* a priority for each standard, FFFF: not used */
+#define MSG_HS_TONE_GROUP	0x882A	/* word 0: the carrier sets of the handshake */
+
+enum {	/* the words of MSG_MULTIMODE_PRIO */
+	P_FAST, P_VECTOR, P_VFRIENDLY, P_V2, P_A2P_M, P_A1_A, P_A1_B, P_A2_I, P_A2_J,
+	P_A2P_I, P_A2P_J, P_A2_A, P_A2_B, P_A2_L1, P_A2_L2, P_A2_M, P_A2P_B, P_A2P_A,
+	P_T1413, P_T1413_ETSI_C, P_T1413_TI, P_A1LITE_A, P_WORDS
+};
+#define P_END	P_WORDS
+
+#define TONE_A43	0x0001
+#define TONE_A43C	0x0002
+#define TONE_B43	0x0004
+#define TONE_B43C	0x0008
+#define TONE_J43	0x0020
+#define TONE_V43	0x0040
+
+static const struct {
+	const char *name;
+	int vdsl;			/* VDSL2 is part of it */
+	unsigned char adsl[10];		/* best first, P_END at the end */
+} annexes[] = {
+	{ "a", 1, { P_A2P_A, P_A2P_M, P_A2_A, P_A2_M, P_A2_L1, P_A2_L2, P_A1_A, P_A1LITE_A,
+		    P_T1413, P_END } },
+	{ "b", 1, { P_A2P_B, P_A2_B, P_A1_B, P_END } },
+	{ "j", 1, { P_A2P_J, P_A2P_B, P_A2_J, P_A2_B, P_A1_B, P_END } },
+	{ "m", 0, { P_A2P_M, P_A2_M, P_END } },
+	{ "at1", 0, { P_T1413, P_END } },
+	{ "admt", 0, { P_A1_A, P_END } },
+	{ "bdmt", 0, { P_A1_B, P_END } },
+	{ "alite", 0, { P_A1LITE_A, P_END } },
+	{ "a2", 0, { P_A2_A, P_END } },
+	{ "b2", 0, { P_A2_B, P_END } },
+	{ "l", 0, { P_A2_L1, P_A2_L2, P_END } },
+	{ "m2", 0, { P_A2_M, P_END } },
+	{ "a2p", 0, { P_A2P_A, P_END } },
+	{ "b2p", 0, { P_A2P_B, P_END } },
+	{ "m2p", 0, { P_A2P_M, P_END } },
+};
+
+static const struct {
+	const char *name;
+	unsigned short adsl, vdsl;
+} tones[] = {
+	{ "a", TONE_A43C | TONE_J43 | TONE_A43, TONE_A43C | TONE_J43 | TONE_A43 },
+	{ "av", TONE_A43C | TONE_J43 | TONE_A43, TONE_A43C | TONE_J43 | TONE_A43 | TONE_V43 },
+	{ "b", TONE_B43 | TONE_B43C, TONE_B43 },
+	{ "bv", TONE_B43 | TONE_B43C, TONE_B43 | TONE_V43 },
+};
+
+static int given(const char *o)
+{
+	return o && *o;
+}
+
+/* 1: the line may come up with ADSL / with VDSL2 */
+static void line_modes(const unsigned short *prio, int *adsl, int *vdsl)
 {
 	unsigned i;
 
-	for (i = 0; i < n; i++)
-		if (msg_send(t[i].id, t[i].w, t[i].nwords, NULL) < 0) {
+	*adsl = *vdsl = 0;
+	for (i = 0; i < P_WORDS; i++)
+		if (prio[i] != 0xFFFF) {
+			if (i == P_VECTOR || i == P_VFRIENDLY || i == P_V2)
+				*vdsl = 1;
+			else if (i != P_FAST)
+				*adsl = 1;
+		}
+}
+
+/* The standards the line may use. Returns 0 when a value is not known. */
+static int build_prio(const unsigned short *tab, unsigned short *w)
+{
+	unsigned i, k, next = 1;
+	int adsl, vdsl;
+
+	memcpy(w, tab, P_WORDS * sizeof(*w));
+	if (given(opt_annex)) {
+		for (k = 0; k < sizeof(annexes) / sizeof(annexes[0]); k++)
+			if (!strcmp(annexes[k].name, opt_annex))
+				break;
+		if (k == sizeof(annexes) / sizeof(annexes[0]))
+			return 0;
+		for (i = 0; i < P_WORDS; i++)
+			w[i] = 0xFFFF;
+		if (annexes[k].vdsl) {
+			/* as in the tables: vectoring first, then plain VDSL2 */
+			w[P_VECTOR] = next++;
+			w[P_V2] = next++;
+		}
+		for (i = 0; annexes[k].adsl[i] != P_END; i++)
+			w[annexes[k].adsl[i]] = next++;
+	}
+	if (given(opt_line_mode)) {
+		int want_adsl = !strcmp(opt_line_mode, "adsl");
+
+		if (!want_adsl && strcmp(opt_line_mode, "vdsl"))
+			return 0;
+		for (i = 0; i < P_WORDS; i++)
+			if ((i == P_VECTOR || i == P_VFRIENDLY || i == P_V2) == want_adsl)
+				w[i] = 0xFFFF;
+	}
+	/* what is left, numbered from 1 in the order it had */
+	for (next = 1; next <= P_WORDS; next++) {
+		for (k = P_WORDS, i = 0; i < P_WORDS; i++)
+			if (w[i] != 0xFFFF && w[i] >= next && (k == P_WORDS || w[i] < w[k]))
+				k = i;
+		if (k == P_WORDS)
+			break;
+		w[k] = next;
+	}
+	line_modes(w, &adsl, &vdsl);
+	return adsl || vdsl;
+}
+
+/* What is sent for a message of the tables: the message itself, or with
+ * the settings worked in. NULL: a setting can not be used.
+ */
+static const unsigned short *with_settings(const struct vrx618_msg *m, unsigned short *buf)
+{
+	if (m->id == MSG_MULTIMODE_PRIO && m->nwords == P_WORDS &&
+	    (given(opt_annex) || given(opt_line_mode)))
+		return build_prio(m->w, buf) ? buf : NULL;
+	if (m->id == MSG_HS_TONE_GROUP && m->nwords >= 1 && given(opt_tone)) {
+		unsigned short prio[P_WORDS];
+		const struct vrx618_msg *p = NULL;
+		unsigned k, i;
+		int adsl = 1, vdsl = 1;
+
+		for (k = 0; k < sizeof(tones) / sizeof(tones[0]); k++)
+			if (!strcmp(tones[k].name, opt_tone))
+				break;
+		if (k == sizeof(tones) / sizeof(tones[0]))
+			return NULL;
+		/* the tones of the kinds of line that are in use */
+		for (i = 0; i < sizeof(vrx618_activate) / sizeof(vrx618_activate[0]); i++)
+			if (vrx618_activate[i].id == MSG_MULTIMODE_PRIO &&
+			    vrx618_activate[i].nwords == P_WORDS)
+				p = &vrx618_activate[i];
+		if (p && build_prio(p->w, prio))
+			line_modes(prio, &adsl, &vdsl);
+		memcpy(buf, m->w, m->nwords * sizeof(*buf));
+		buf[0] = (adsl ? tones[k].adsl : 0) | (vdsl ? tones[k].vdsl : 0);
+		return buf;
+	}
+	return m->w;
+}
+
+static int dump_only;	/* print the messages instead of sending them */
+
+static int send_table(const char *name, const struct vrx618_msg *t, unsigned n)
+{
+	unsigned short buf[VRX618_MSG_MAX_WORDS];
+	const unsigned short *w;
+	unsigned i, k;
+
+	for (i = 0; i < n; i++) {
+		w = with_settings(&t[i], buf);
+		if (!w) {
+			say(LOG_ERR, "%s: a setting of the line is not known (annex %s, tone %s, line mode %s)",
+			    name, given(opt_annex) ? opt_annex : "-", given(opt_tone) ? opt_tone : "-",
+			    given(opt_line_mode) ? opt_line_mode : "-");
+			return -1;
+		}
+		if (dump_only) {
+			printf("%s %04X %u", name, t[i].id, t[i].nwords);
+			for (k = 0; k < t[i].nwords; k++)
+				printf(" %04X", w[k]);
+			putchar('\n');
+			continue;
+		}
+		if (msg_send(t[i].id, w, t[i].nwords, NULL) < 0) {
 			say(LOG_ERR, "%s: message %u of %u (%04X) failed", name, i + 1, n, t[i].id);
 			return -1;
 		}
+	}
 	return 0;
 }
 
@@ -1088,7 +1268,7 @@ int main(int argc, char **argv)
 	int c, was_up = 0, rc = 1;
 	char dir[256], *slash;
 
-	while ((c = getopt(argc, argv, "d:s:l:n:i:v")) != -1) {
+	while ((c = getopt(argc, argv, "d:s:l:n:i:va:t:m:x:o:D")) != -1) {
 		if (c == 'd')
 			dev_path = optarg;
 		else if (c == 's')
@@ -1101,8 +1281,27 @@ int main(int argc, char **argv)
 			interval = atoi(optarg) > 0 ? atoi(optarg) : 5;
 		else if (c == 'v')
 			verbose = 1;
+		else if (c == 'a')
+			opt_annex = optarg;
+		else if (c == 't')
+			opt_tone = optarg;
+		else if (c == 'm')
+			opt_line_mode = optarg;
+		else if (c == 'x')
+			opt_xfer_mode = optarg;
+		else if (c == 'o')
+			opt_snr_offset = atoi(optarg);
+		else if (c == 'D')
+			dump_only = 1;
 		else
 			return 2;
+	}
+	if (dump_only) {
+		/* what the settings make of the tables, for tests */
+		return send_table("boot", vrx618_boot, sizeof(vrx618_boot) / sizeof(vrx618_boot[0])) < 0 ||
+		       send_table("init", vrx618_init, sizeof(vrx618_init) / sizeof(vrx618_init[0])) < 0 ||
+		       send_table("activate", vrx618_activate,
+				  sizeof(vrx618_activate) / sizeof(vrx618_activate[0])) < 0;
 	}
 	openlog("vrx618d", LOG_PID | LOG_PERROR, LOG_DAEMON);
 	signal(SIGINT, on_sig);
@@ -1132,6 +1331,15 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	say(LOG_INFO, "starting, firmware %s", fw_version[0] ? fw_version : "of unknown version");
+	if (given(opt_annex) || given(opt_tone) || given(opt_line_mode))
+		say(LOG_INFO, "settings of the line: annex %s, tone %s, line mode %s",
+		    given(opt_annex) ? opt_annex : "as built in", given(opt_tone) ? opt_tone : "as built in",
+		    given(opt_line_mode) ? opt_line_mode : "as built in");
+	/* what the datapath and the firmware do not offer here */
+	if (given(opt_xfer_mode) && strcmp(opt_xfer_mode, "ptm"))
+		say(LOG_WARNING, "encapsulation %s is not supported, the line uses PTM", opt_xfer_mode);
+	if (opt_snr_offset)
+		say(LOG_WARNING, "a downstream SNR offset is not supported, the line uses none");
 	led("blink");
 
 	if (driver_init() < 0 || wait_state(ST_RESET, 20) < 0)
