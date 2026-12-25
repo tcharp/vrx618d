@@ -33,7 +33,8 @@ define Package/vrx618-dsl-control/description
 
   The firmware files xcpe_fw.bin and aca_fw.bin are not included. They have
   to be taken out of a vendor's firmware image and put into
-  /lib/firmware/09AA by the user.
+  /lib/firmware/09AA by the user. A sysupgrade that keeps the settings
+  keeps them as well.
 endef
 
 define Build/Compile
@@ -52,6 +53,8 @@ define Package/vrx618-dsl-control/install
 	$(INSTALL_BIN) ./files/vrx618-dsl.init $(1)/etc/init.d/vrx618-dsl
 	$(INSTALL_BIN) ./files/run.sh $(1)/usr/lib/vrx618-dsl/
 	$(INSTALL_BIN) ./files/dsl.rpcd $(1)/usr/libexec/rpcd/dsl
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) ./files/vrx618-dsl.keep $(1)/lib/upgrade/keep.d/vrx618-dsl-control
 endef
 
 $(eval $(call BuildPackage,vrx618-dsl-control))
