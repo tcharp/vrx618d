@@ -697,13 +697,19 @@ static void json_raw(FILE *f)
 		cache[0] = '\0';
 		for (i = 0; i < sizeof(q) / sizeof(q[0]); i++) {
 			n = msg_send(q[i].id, q[i].w, q[i].n, a);
+			if (n < 0)
+				n = 0;
+			/* at most 16 for the name, 5 for each word, 1 for the
+			 * quote: an answer that does not fit is left out whole
+			 */
+			if (len + 16 + (size_t)(n / 2) * 5 + 2 > sizeof(cache))
+				continue;
 			len += snprintf(cache + len, sizeof(cache) - len, "%s\"%04X_%u\":\"",
-					i ? "," : "", q[i].id, q[i].w[1]);
-			for (k = 0; k < n / 2 && len + 6 < sizeof(cache); k++)
+					len ? "," : "", q[i].id, q[i].w[1]);
+			for (k = 0; k < n / 2; k++)
 				len += snprintf(cache + len, sizeof(cache) - len, "%s%04X",
 						k ? " " : "", a[k]);
-			if (len + 2 < sizeof(cache))
-				len += snprintf(cache + len, sizeof(cache) - len, "\"");
+			len += snprintf(cache + len, sizeof(cache) - len, "\"");
 		}
 	}
 	fprintf(f, ",\"raw\":{%s}", cache);
