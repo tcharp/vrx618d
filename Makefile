@@ -22,7 +22,7 @@ define Package/vrx618-dsl-control
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Control daemon for VRX618/VRX619 DSL chips
-  DEPENDS:=@TARGET_intel_mips +kmod-vrx619-dsl
+  DEPENDS:=@TARGET_intel_mips +kmod-vrx619-dsl +rpcd
 endef
 
 define Package/vrx618-dsl-control/description
