@@ -534,6 +534,87 @@ static unsigned u32(const unsigned short *w, unsigned i)
 	return w[i] | ((unsigned)w[i + 1] << 16);
 }
 
+/*
+ * The firmware counts errors in intervals of 3276.8 s. An answer has the
+ * time within the running interval in 0.1 s, the counters of the running
+ * interval and those of the interval before. The sums since the line came
+ * up are kept here: the interval before is added when a new one has begun,
+ * and what the running interval had counted before showtime is left out.
+ * For that an answer has to be read at least once in an interval.
+ */
+#define ACC_MAX		5
+
+struct acc {
+	unsigned long long done[ACC_MAX];	/* intervals that are over */
+	unsigned cur[ACC_MAX], base[ACC_MAX];	/* running interval; what it had at showtime */
+	unsigned ts;
+	int valid;
+};
+
+static struct acc acc_line[2];		/* 0 this end, 1 the other end */
+static struct acc acc_chan[2][2];	/* the same, and the bearer channel */
+static struct acc acc_rtx[2];		/* 0 downstream, 1 upstream */
+static double t_rtx;
+
+static void acc_forget(void)
+{
+	memset(acc_line, 0, sizeof(acc_line));
+	memset(acc_chan, 0, sizeof(acc_chan));
+	memset(acc_rtx, 0, sizeof(acc_rtx));
+	t_rtx = 0;
+}
+
+/* a: the answer; the words where the time, the n counters of the running
+ * interval and those of the interval before begin; a counter has two words
+ */
+static void acc_take(struct acc *r, const unsigned short *a, unsigned ts_at,
+		     unsigned cur_at, unsigned prev_at, unsigned n)
+{
+	unsigned ts = u32(a, ts_at), k, v;
+
+	for (k = 0; k < n; k++) {
+		if (r->valid && ts < r->ts) {
+			/* a new interval: the last one is complete now */
+			v = u32(a, prev_at + 2 * k);
+			r->done[k] += v > r->base[k] ? v - r->base[k] : 0;
+			r->base[k] = 0;
+		}
+		r->cur[k] = u32(a, cur_at + 2 * k);
+		if (!r->valid)
+			r->base[k] = r->cur[k];
+	}
+	r->ts = ts;
+	r->valid = 1;
+}
+
+static unsigned long long acc_sum(const struct acc *r, unsigned k)
+{
+	return r->done[k] + (r->cur[k] > r->base[k] ? r->cur[k] - r->base[k] : 0);
+}
+
+/*
+ * Retransmission counters (G.998.4): words 0-1 the time, 2-3 the
+ * retransmitted, 4-5 the corrected and 6-7 the uncorrected DTUs of the
+ * running interval, 10-15 the same three of the interval before. Which
+ * message is which direction was found on a line: its uncorrected DTUs go
+ * up together with the code violations of that end.
+ */
+#define RTX_PERIOD	30	/* seconds between two readings; far below an interval */
+
+static void rtx_poll(void)
+{
+	static const unsigned short id[2] = { MSG_RTX_COUNTERS_DS, MSG_RTX_COUNTERS_US };
+	unsigned short req = 0x0024, a[MAX_WORDS];
+	unsigned d;
+
+	if (t_rtx && now() - t_rtx < RTX_PERIOD)
+		return;
+	t_rtx = now();
+	for (d = 0; d < 2; d++)
+		if (msg_send(id[d], &req, 1, a) >= 32)
+			acc_take(&acc_rtx[d], a, 0, 2, 10, 3);
+}
+
 /* Reads the values of one direction. Word positions were found by comparing. */
 static void read_dir(struct dir_status *d, int downstream)
 {
@@ -564,19 +645,34 @@ static void read_dir(struct dir_status *d, int downstream)
 	}
 	/* near end counters describe the downstream, far end ones the upstream */
 	req[0] = downstream ? 0x0070 : 0x004C;
-	if (msg_send(downstream ? MSG_LINE_COUNTERS_NE : MSG_LINE_COUNTERS_FE, req, 1, a) >= 24) {
-		d->fecs = u32(a, 2);
-		d->es = u32(a, 4);
-		d->ses = u32(a, 6);
-		d->loss = u32(a, 8);
-		d->uas = u32(a, 10);
+	/* words 0-1 the time, 2-11 the five counters of the running interval,
+	 * 20-29 those of the interval before
+	 */
+	if (msg_send(downstream ? MSG_LINE_COUNTERS_NE : MSG_LINE_COUNTERS_FE, req, 1, a) >= 60) {
+		struct acc *l = &acc_line[!downstream];
+
+		acc_take(l, a, 0, 2, 20, 5);
+		d->fecs = acc_sum(l, 0);
+		d->es = acc_sum(l, 1);
+		d->ses = acc_sum(l, 2);
+		d->loss = acc_sum(l, 3);
+		d->uas = acc_sum(l, 4);
 	}
 	for (ch = 0; ch < 2; ch++) {
 		req[0] = downstream ? 0x0038 : 0x0018;
 		req[1] = ch;
-		if (msg_send(downstream ? MSG_CHAN_COUNTERS_NE : MSG_CHAN_COUNTERS_FE, req, 2, a) >= 16) {
-			d->cv += u32(a, 4);
-			d->fec += u32(a, 6);
+		/* words 2-3 the time, 4-7 code violations and corrections of
+		 * the running interval; those of the interval before follow
+		 * at 12 in the answer of this end and at 8 in the short one
+		 * of the other end
+		 */
+		if (msg_send(downstream ? MSG_CHAN_COUNTERS_NE : MSG_CHAN_COUNTERS_FE, req, 2, a) >=
+		    (downstream ? 32 : 24)) {
+			struct acc *c = &acc_chan[!downstream][ch];
+
+			acc_take(c, a, 2, 4, downstream ? 12 : 8, 2);
+			d->cv += acc_sum(c, 0);
+			d->fec += acc_sum(c, 1);
 		}
 	}
 	/* Retransmission (G.998.4): words 0-1 a time stamp, 2-3 the error
@@ -628,72 +724,6 @@ static const char *profile_name(void)
 	return NULL;
 }
 
-/*
- * Retransmission counters (G.998.4). The firmware counts them for each
- * direction and in intervals of 3276.8 s. In the answer the words 0-1 are
- * the time within the running interval in 0.1 s, 2-3 the retransmitted,
- * 4-5 the corrected and 6-7 the uncorrected DTUs of the running interval,
- * 10-15 the same three of the interval before. Which message is which
- * direction was found on a line: its uncorrected DTUs go up together with
- * the code violations of that end.
- *
- * The sum since the line came up is kept here: the interval before is added
- * when a new one has begun. What was counted before showtime is left out.
- */
-#define RTX_PERIOD	30	/* seconds between two readings; far below an interval */
-
-static struct rtx {
-	unsigned long long done[3];	/* intervals that are over */
-	unsigned cur[3], base[3];	/* running interval; what it had at showtime */
-	unsigned ts;
-	int valid;
-} rtx[2];				/* 0 downstream, 1 upstream */
-static double t_rtx;
-
-static void rtx_forget(void)
-{
-	memset(rtx, 0, sizeof(rtx));
-	t_rtx = 0;
-}
-
-static void rtx_take(struct rtx *r, const unsigned short *a)
-{
-	unsigned ts = a[0] | (unsigned)a[1] << 16, k, v;
-
-	for (k = 0; k < 3; k++) {
-		if (r->valid && ts < r->ts) {
-			/* a new interval: the last one is complete in 10-15 */
-			v = a[10 + 2 * k] | (unsigned)a[11 + 2 * k] << 16;
-			r->done[k] += v > r->base[k] ? v - r->base[k] : 0;
-			r->base[k] = 0;
-		}
-		r->cur[k] = a[2 + 2 * k] | (unsigned)a[3 + 2 * k] << 16;
-		if (!r->valid)
-			r->base[k] = r->cur[k];
-	}
-	r->ts = ts;
-	r->valid = 1;
-}
-
-static unsigned long long rtx_sum(const struct rtx *r, unsigned k)
-{
-	return r->done[k] + (r->cur[k] > r->base[k] ? r->cur[k] - r->base[k] : 0);
-}
-
-static void rtx_poll(void)
-{
-	static const unsigned short id[2] = { MSG_RTX_COUNTERS_DS, MSG_RTX_COUNTERS_US };
-	unsigned short req = 0x0024, a[MAX_WORDS];
-	unsigned d;
-
-	if (t_rtx && now() - t_rtx < RTX_PERIOD)
-		return;
-	t_rtx = now();
-	for (d = 0; d < 2; d++)
-		if (msg_send(id[d], &req, 1, a) >= 32)
-			rtx_take(&rtx[d], a);
-}
-
 static void json_dir(FILE *f, const char *name, const struct dir_status *d)
 {
 	/* rates in bit/s; a 64 bit product, and no "0000" for a rate of 0 */
@@ -714,7 +744,7 @@ static void json_dir(FILE *f, const char *name, const struct dir_status *d)
 /* far: 0 for this end (it receives downstream), 1 for the other end */
 static void json_err(FILE *f, const char *name, const struct dir_status *d, int far, int last)
 {
-	const struct rtx *rx = &rtx[far], *tx = &rtx[!far];
+	const struct acc *rx = &acc_rtx[far], *tx = &acc_rtx[!far];
 
 	fprintf(f, "\"%s\":{\"es\":%u,\"ses\":%u,\"loss\":%u,\"uas\":%u,\"fecs\":%u,"
 		"\"cv_c\":%u,\"fec_c\":%u",
@@ -727,9 +757,9 @@ static void json_err(FILE *f, const char *name, const struct dir_status *d, int 
 	 */
 	if (rx->valid)
 		fprintf(f, ",\"rx_corrupted\":%llu,\"rx_uncorrected_protected\":%llu,\"rx_corrected\":%llu",
-			rtx_sum(rx, 1) + rtx_sum(rx, 2), rtx_sum(rx, 2), rtx_sum(rx, 1));
+			acc_sum(rx, 1) + acc_sum(rx, 2), acc_sum(rx, 2), acc_sum(rx, 1));
 	if (tx->valid)
-		fprintf(f, ",\"tx_retransmitted\":%llu", rtx_sum(tx, 0));
+		fprintf(f, ",\"tx_retransmitted\":%llu", acc_sum(tx, 0));
 	fprintf(f, "}%s", last ? "" : ",");
 }
 
@@ -902,7 +932,7 @@ static void showtime_enter(void)
 	msg_send(MSG_TX_ERROR_CONTROL, txerr, 6, NULL);
 	msg_send(MSG_TEST_PARAMS_REQUEST, tparm, 1, NULL);
 	t_showtime = now();
-	rtx_forget();
+	acc_forget();
 	t_snr_req = now() + SNR_FIRST - SNR_AGAIN;
 	us_retry = 1;
 	n_showtime++;
