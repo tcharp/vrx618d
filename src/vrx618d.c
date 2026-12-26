@@ -384,6 +384,7 @@ static const unsigned short *with_settings(const struct vrx618_msg *m, unsigned 
 }
 
 static int dump_only;	/* print the messages instead of sending them */
+static int test_reads;	/* only read the status of a running line this often */
 
 static int send_table(const char *name, const struct vrx618_msg *t, unsigned n)
 {
@@ -1268,7 +1269,7 @@ int main(int argc, char **argv)
 	int c, was_up = 0, rc = 1;
 	char dir[256], *slash;
 
-	while ((c = getopt(argc, argv, "d:s:l:n:i:va:t:m:x:o:D")) != -1) {
+	while ((c = getopt(argc, argv, "d:s:l:n:i:va:t:m:x:o:DT:")) != -1) {
 		if (c == 'd')
 			dev_path = optarg;
 		else if (c == 's')
@@ -1293,6 +1294,8 @@ int main(int argc, char **argv)
 			opt_snr_offset = atoi(optarg);
 		else if (c == 'D')
 			dump_only = 1;
+		else if (c == 'T')
+			test_reads = atoi(optarg);
 		else
 			return 2;
 	}
@@ -1302,6 +1305,34 @@ int main(int argc, char **argv)
 		       send_table("init", vrx618_init, sizeof(vrx618_init) / sizeof(vrx618_init[0])) < 0 ||
 		       send_table("activate", vrx618_activate,
 				  sizeof(vrx618_activate) / sizeof(vrx618_activate[0])) < 0;
+	}
+	if (test_reads > 0) {
+		/* Reads the status of a line that another instance of this
+		 * program keeps up, and sends nothing that changes the line:
+		 * for trying a new version next to the one that runs. The
+		 * status goes to the file given with -s.
+		 */
+		if (!strcmp(status_path, "/var/run/vrx618/status.json")) {
+			fprintf(stderr, "-T needs a status file of its own (-s)\n");
+			return 2;
+		}
+		fd_cmd = open(dev_path, O_RDWR);
+		if (fd_cmd < 0) {
+			fprintf(stderr, "%s: %s\n", dev_path, strerror(errno));
+			return 1;
+		}
+		if (state_get() < 0) {
+			fprintf(stderr, "no answer of the firmware\n");
+			return 1;
+		}
+		t_showtime = now();
+		while (test_reads-- > 0) {
+			write_status();
+			if (test_reads)
+				sleep(2);
+		}
+		close(fd_cmd);
+		return 0;
 	}
 	openlog("vrx618d", LOG_PID | LOG_PERROR, LOG_DAEMON);
 	signal(SIGINT, on_sig);
