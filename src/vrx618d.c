@@ -63,6 +63,7 @@
 #define MSG_RTX_PM_US		0x0A2B
 #define MSG_DATAPATH_COUNTERS	0x1333
 #define MSG_OLR_STATS_DS	0x0360
+#define MSG_TEMP_READ		0x0362	/* temperatures of the DSL chip */
 
 /*
  * The modem state is one bit of a 32 bit word (words 0 and 1 of the state
@@ -185,6 +186,9 @@ static void led(const char *mode)
 	fclose(f);
 }
 
+/* What the firmware returned for the last message, 0 if it took it */
+static unsigned msg_ret;
+
 /* Sends a message and reads its answer. Returns the bytes of the answer, <0 on error. */
 static int msg_send(unsigned id, const unsigned short *wr, unsigned nwords, unsigned short *ack)
 {
@@ -215,6 +219,7 @@ static int msg_send(unsigned id, const unsigned short *wr, unsigned nwords, unsi
 		    r < 0 ? strerror(errno) : "-", a.cntrl.nerror, a.ackmsg.cntrl.nerror);
 		return -1;
 	}
+	msg_ret = a.ackmsg.ret_code;
 	if (a.ackmsg.ret_code && verbose)
 		say(LOG_DEBUG, "message %04X: firmware returns %04X", id, a.ackmsg.ret_code);
 	if (ack)
@@ -1047,6 +1052,43 @@ static void json_olr(FILE *f)
 		ds[0], ds[3], ds[2], us[0], us[3], us[2]);
 }
 
+/*
+ * Temperatures of the DSL chip, CMD_Temp_Read of the PMI driver's
+ * drv_dsl_pmi_fw_include.h: after the symbol counter in words 0 and 1 come
+ * four sensors in half degrees Celsius, 250 for one that has no reading.
+ * A firmware that does not know the message returns an error for it, and
+ * then there are no temperatures in the status. Read every ten seconds.
+ */
+static void json_temp(FILE *f)
+{
+	static const unsigned short req[1] = { 12 };
+	static const char *const name[4] = { "top", "arc0", "arc1", "pmd" };
+	static char cache[96];
+	static double t_cache;
+	unsigned short a[MAX_WORDS];
+	size_t len = 0;
+	unsigned i;
+
+	if (!t_cache || now() - t_cache >= 10) {
+		t_cache = now();
+		cache[0] = '\0';
+		if (msg_send(MSG_TEMP_READ, req, 1, a) >= 12 && !msg_ret) {
+			for (i = 0; i < 4; i++) {
+				int v = (short)a[2 + i];
+
+				if (v == 250 || v < -80 || v > 300)
+					continue;
+				len += snprintf(cache + len, sizeof(cache) - len,
+						"%s\"%s\":%s%d.%d", len ? "," : "",
+						name[i], v < 0 ? "-" : "",
+						abs(v) / 2, abs(v) & 1 ? 5 : 0);
+			}
+		}
+	}
+	if (cache[0])
+		fprintf(f, ",\"temperature\":{%s}", cache);
+}
+
 /* Writes the status file. In showtime the values are read from the firmware. */
 static void write_status(void)
 {
@@ -1092,6 +1134,7 @@ static void write_status(void)
 		json_err(f, "far", &us, 1, 1);
 		fputs("}", f);
 		json_olr(f);
+		json_temp(f);
 		json_raw(f);
 	} else {
 		fputs(",\"downstream\":{},\"upstream\":{},\"errors\":{\"near\":{},\"far\":{}}", f);
