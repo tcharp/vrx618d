@@ -5,6 +5,8 @@
 # setup only once after it was loaded, so every start begins with unloading.
 #   run.sh [options of vrx618d]   load the drivers, become the daemon
 #   run.sh unload                 only unload the drivers
+#   touch /var/run/vrx618/takeover before a start: do not load anything,
+#                                 take over the line that is up
 
 unload() {
 	[ -e /sys/class/dsl_dp/dsl_dp_0/dev_op_cfg_state ] && {
@@ -16,6 +18,18 @@ unload() {
 		[ -d /sys/module/$m ] && rmmod $m
 	done
 }
+
+# Taking over a line that is up, asked for once with this file: the daemon
+# before has ended without taking the line down (signal USR2, or killed), the
+# drivers and the firmware run on. Without a line in showtime the daemon ends
+# and the next start is an ordinary one.
+TAKEOVER=/var/run/vrx618/takeover
+if [ "$1" != unload ] && [ -e $TAKEOVER ]; then
+	rm -f $TAKEOVER
+	if [ -d /sys/module/dsl_gfast_drv_pmi ] && [ -d /sys/module/dsl_gfast_drv_dp ]; then
+		exec /usr/sbin/vrx618d -A "$@"
+	fi
+fi
 
 unload
 [ "$1" = unload ] && exit 0

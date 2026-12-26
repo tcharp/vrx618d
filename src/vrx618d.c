@@ -384,6 +384,8 @@ static const unsigned short *with_settings(const struct vrx618_msg *m, unsigned 
 }
 
 static int dump_only;	/* print the messages instead of sending them */
+static int attach;	/* take over a line that is up instead of starting one */
+static volatile sig_atomic_t handover;	/* end without taking the line down */
 static int test_reads;	/* only read the status of a running line this often */
 
 static int send_table(const char *name, const struct vrx618_msg *t, unsigned n)
@@ -614,11 +616,33 @@ static int dp_showtime(unsigned on)
 	return 0;
 }
 
+/* A second handle that gets the events of the firmware. It belongs to the
+ * handle only and sends nothing to the firmware.
+ */
+static int events_init(void)
+{
+	struct dsl_pmi_ioctl_dev_auto_msg_ctrl_s e;
+
+	fd_evt = open(dev_path, O_RDWR);
+	if (fd_evt < 0) {
+		say(LOG_ERR, "%s: %s", dev_path, strerror(errno));
+		return -1;
+	}
+	memset(&e, 0, sizeof(e));
+	e.cntrl.nlength = sizeof(e);
+	e.n_evt_buffers = 8;	/* the pieces of the upstream values come in a row */
+	e.devicemsg_mask = 1;
+	if (ioctl(fd_evt, FIO_DSL_PMI_DEV_AUTOMSG_CTRL_SET, &e) < 0 || e.cntrl.nerror) {
+		say(LOG_ERR, "event setup: %s, nerror=%d", strerror(errno), e.cntrl.nerror);
+		return -1;
+	}
+	return 0;
+}
+
 static int driver_init(void)
 {
 	struct dsl_pmi_ioctl_drv_config_set_s d;
 	struct dsl_pmi_ioctl_dev_config_s c;
-	struct dsl_pmi_ioctl_dev_auto_msg_ctrl_s e;
 	struct dsl_pmi_ioctl_dev_fw_download_s f;
 
 	memset(&d, 0, sizeof(d));
@@ -642,19 +666,8 @@ static int driver_init(void)
 		say(LOG_ERR, "device setup: %s, nerror=%d", strerror(errno), c.cntrl.nerror);
 		return -1;
 	}
-	fd_evt = open(dev_path, O_RDWR);
-	if (fd_evt < 0) {
-		say(LOG_ERR, "%s: %s", dev_path, strerror(errno));
+	if (events_init() < 0)
 		return -1;
-	}
-	memset(&e, 0, sizeof(e));
-	e.cntrl.nlength = sizeof(e);
-	e.n_evt_buffers = 8;	/* the pieces of the upstream values come in a row */
-	e.devicemsg_mask = 1;
-	if (ioctl(fd_evt, FIO_DSL_PMI_DEV_AUTOMSG_CTRL_SET, &e) < 0 || e.cntrl.nerror) {
-		say(LOG_ERR, "event setup: %s, nerror=%d", strerror(errno), e.cntrl.nerror);
-		return -1;
-	}
 	/* No image passed: the driver loads xcpe_fw.bin through request_firmware. */
 	memset(&f, 0, sizeof(f));
 	f.cntrl.nlength = sizeof(f);
@@ -1250,10 +1263,42 @@ static int stall_check(void)
 
 static void on_sig(int s)
 {
-	if (s == SIGUSR1)
+	if (s == SIGUSR1) {
 		resync = 1;
-	else
+	} else {
+		if (s == SIGUSR2)
+			handover = 1;
 		stop = 1;
+	}
+}
+
+/* What the instance before knew of the line, from its status file: when it
+ * came up and how often. Without the file the line counts from now.
+ */
+static void takeover_restore(void)
+{
+	char buf[1024];
+	const char *q;
+	long up = 0;
+	size_t n;
+	FILE *f = fopen(status_path, "r");
+
+	n_showtime = 1;
+	n_activate = 1;
+	if (f) {
+		n = fread(buf, 1, sizeof(buf) - 1, f);
+		buf[n] = '\0';
+		fclose(f);
+		if ((q = strstr(buf, "\"uptime\":")))
+			up = atol(q + 9);
+		if ((q = strstr(buf, "\"activations\":")) && atoi(q + 14) > 0)
+			n_activate = atoi(q + 14);
+		if ((q = strstr(buf, "\"showtimes\":")) && atoi(q + 12) > 0)
+			n_showtime = atoi(q + 12);
+		if ((q = strstr(buf, "\"stalls\":")))
+			n_stall = atoi(q + 9);
+	}
+	t_showtime = now() - (up > 0 ? up : 0);
 }
 
 static int have_file(const char *p)
@@ -1269,7 +1314,7 @@ int main(int argc, char **argv)
 	int c, was_up = 0, rc = 1;
 	char dir[256], *slash;
 
-	while ((c = getopt(argc, argv, "d:s:l:n:i:va:t:m:x:o:DT:")) != -1) {
+	while ((c = getopt(argc, argv, "d:s:l:n:i:va:t:m:x:o:DT:A")) != -1) {
 		if (c == 'd')
 			dev_path = optarg;
 		else if (c == 's')
@@ -1296,6 +1341,8 @@ int main(int argc, char **argv)
 			dump_only = 1;
 		else if (c == 'T')
 			test_reads = atoi(optarg);
+		else if (c == 'A')
+			attach = 1;
 		else
 			return 2;
 	}
@@ -1338,6 +1385,7 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	signal(SIGUSR1, on_sig);
+	signal(SIGUSR2, on_sig);
 	signal(SIGPIPE, SIG_IGN);
 
 	snprintf(dir, sizeof(dir), "%s", status_path);
@@ -1371,32 +1419,58 @@ int main(int argc, char **argv)
 		say(LOG_WARNING, "encapsulation %s is not supported, the line uses PTM", opt_xfer_mode);
 	if (opt_snr_offset)
 		say(LOG_WARNING, "a downstream SNR offset is not supported, the line uses none");
-	led("blink");
+	if (attach) {
+		/* Another instance has brought the line up and has left it as
+		 * it is: go on from there. Nothing is sent that configures or
+		 * activates the line, and the drivers are not set up again.
+		 */
+		if (events_init() < 0 || state_get() < 0) {
+			rc = 1;
+			goto leave;
+		}
+		if (!(state & ST_SHOWTIME)) {
+			say(LOG_ERR, "no line in showtime to take over (state %05X)",
+			    state == ST_NONE ? 0 : state);
+			rc = 4;
+			goto leave;
+		}
+		takeover_restore();
+		acc_forget();
+		stall_reset();
+		us_retry = 0;
+		t_snr_req = now() - SNR_FIRST + 5;
+		was_up = 1;
+		led("on");
+		say(LOG_NOTICE, "took over the line in showtime, up for %ld s",
+		    (long)(now() - t_showtime));
+	} else {
+		led("blink");
 
-	if (driver_init() < 0 || wait_state(ST_RESET, 20) < 0)
-		goto out;
-	{
-		static const unsigned short zero[1] = { 0 };
+		if (driver_init() < 0 || wait_state(ST_RESET, 20) < 0)
+			goto out;
+		{
+			static const unsigned short zero[1] = { 0 };
 
-		if (msg_send(MSG_OPERATOR_CONFIG, zero, 1, NULL) < 0)
+			if (msg_send(MSG_OPERATOR_CONFIG, zero, 1, NULL) < 0)
+				goto out;
+		}
+		if (send_table("boot", vrx618_boot, sizeof(vrx618_boot) / sizeof(vrx618_boot[0])) < 0 ||
+		    state_set(ST_READY) < 0 || wait_state(ST_READY, 15) < 0)
+			goto out;
+
+		/* The datapath driver registers with the PMI driver when it is loaded. */
+		if (system("modprobe dsl_gfast_drv_dp") != 0) {
+			say(LOG_ERR, "loading the datapath driver failed");
+			goto out;
+		}
+		sleep(1);
+		if (dp_state_set(PMI_DP_ACC_DEV_CFG_STATE_DEV_RUN, PMI_DP_ACC_DEV_CFG_TC_MODE_PTM) < 0)
+			goto out;
+		if (send_table("init", vrx618_init, sizeof(vrx618_init) / sizeof(vrx618_init[0])) < 0)
+			goto out;
+		if (activate() < 0)
 			goto out;
 	}
-	if (send_table("boot", vrx618_boot, sizeof(vrx618_boot) / sizeof(vrx618_boot[0])) < 0 ||
-	    state_set(ST_READY) < 0 || wait_state(ST_READY, 15) < 0)
-		goto out;
-
-	/* The datapath driver registers with the PMI driver when it is loaded. */
-	if (system("modprobe dsl_gfast_drv_dp") != 0) {
-		say(LOG_ERR, "loading the datapath driver failed");
-		goto out;
-	}
-	sleep(1);
-	if (dp_state_set(PMI_DP_ACC_DEV_CFG_STATE_DEV_RUN, PMI_DP_ACC_DEV_CFG_TC_MODE_PTM) < 0)
-		goto out;
-	if (send_table("init", vrx618_init, sizeof(vrx618_init) / sizeof(vrx618_init[0])) < 0)
-		goto out;
-	if (activate() < 0)
-		goto out;
 	write_status();
 
 	while (!stop) {
@@ -1483,6 +1557,13 @@ int main(int argc, char **argv)
 		}
 	}
 	rc = 0;
+	if (handover) {
+		/* asked to end without touching the line: another instance
+		 * takes it over
+		 */
+		say(LOG_NOTICE, "leaving the line as it is");
+		goto leave;
+	}
 out:
 	if (was_up || (state != ST_NONE && (state & ST_SHOWTIME)))
 		dp_showtime(0);
@@ -1492,6 +1573,7 @@ out:
 	write_status();
 	led("off");
 	say(LOG_INFO, "stopped%s", rc ? " after an error" : "");
+leave:
 	if (fd_evt >= 0)
 		close(fd_evt);
 	if (fd_cmd >= 0)
