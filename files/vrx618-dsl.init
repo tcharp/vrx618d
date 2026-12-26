@@ -7,6 +7,8 @@ USE_PROCD=1
 
 FW=/lib/firmware/09AA
 
+extra_command "takeover" "Start the daemon anew, the line stays up"
+
 start_service() {
 	if [ ! -s $FW/xcpe_fw.bin ] || [ ! -s $FW/aca_fw.bin ]; then
 		logger -t vrx618-dsl -p daemon.err "no firmware: put xcpe_fw.bin and aca_fw.bin into $FW and start this service again"
@@ -45,4 +47,42 @@ service_stopped() {
 reload_service() {
 	local pid
 	pid=$(pidof vrx618d) && kill -USR1 $pid
+}
+
+# What the commands do to the line:
+#   restart    everything anew: drivers, firmware, configuration. The line
+#              goes down and trains again. Needed for new settings of the
+#              line, new firmware, new drivers.
+#   reload     the line goes down and up again, the firmware runs on
+#   takeover   only the daemon is started anew, for a new version of it or
+#              when it misbehaves. The firmware keeps the line up meanwhile,
+#              nothing of the line is touched.
+takeover() {
+	local old new t=0
+
+	old=$(pidof vrx618d) || {
+		echo "the daemon does not run: use start" >&2
+		return 1
+	}
+	[ "$(jsonfilter -i /var/run/vrx618/status.json -e '@.up' 2>/dev/null)" = true ] || {
+		echo "the line is not up, there is nothing to take over: use restart" >&2
+		return 1
+	}
+	# run.sh starts the daemon with -A once when it finds this file; the
+	# daemon leaves the line as it is when it ends on USR2; procd starts
+	# it again after the time given with "respawn"
+	touch /var/run/vrx618/takeover
+	kill -USR2 "$old"
+	while [ $t -lt 40 ]; do
+		sleep 1
+		t=$((t + 1))
+		new=$(pidof vrx618d) || continue
+		[ "$new" != "$old" ] || continue
+		if logread -e "vrx618d\[$new\]: took over the line" | grep -q .; then
+			echo "taken over after $t s"
+			return 0
+		fi
+	done
+	echo "no takeover within $t s, see logread -e vrx618d" >&2
+	return 1
 }
