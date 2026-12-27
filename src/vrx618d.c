@@ -1207,11 +1207,17 @@ static void showtime_leave(void)
  * training of the line. Because every training is seen by the provider,
  * there are at most MAX_RESTARTS of them in RESTART_WINDOW seconds.
  *
+ * A step has helped once RECOVERED packets have come in since it was taken,
+ * however slowly: a quiet line brings one packet every few seconds, and it
+ * must not stay at step 1 for that, or the next stall, days later, would go
+ * straight to step 2.
+ *
  * Returns 0, or -1 when the daemon has to end for a restart.
  */
 #define MAX_RESTARTS	3
 #define RESTART_WINDOW	(6 * 3600)
 #define RESTART_PAUSE	3600
+#define RECOVERED	3
 
 /* Notes this restart; false if there were too many already. */
 static int restart_allowed(void)
@@ -1244,6 +1250,7 @@ static int restart_allowed(void)
 static struct {
 	long stalls;			/* driver counter when showtime began */
 	unsigned long long rx, tx, rx0;	/* last seen, and at showtime */
+	unsigned long long rx_step;	/* when the last step was taken */
 	double rx_moved, acted;
 	int step;
 } sw;
@@ -1251,7 +1258,7 @@ static struct {
 static void stall_reset(void)
 {
 	sw.stalls = dp_stalls();
-	sw.rx = sw.rx0 = net_stat("rx_packets");
+	sw.rx = sw.rx0 = sw.rx_step = net_stat("rx_packets");
 	sw.tx = net_stat("tx_packets");
 	sw.rx_moved = now();
 	sw.acted = 0;
@@ -1265,14 +1272,14 @@ static int stall_check(void)
 	int stalled;
 
 	if (rx != sw.rx) {
-		if (sw.step && rx - sw.rx >= 3) {
-			say(LOG_NOTICE, "datapath moves again after step %d", sw.step);
-			sw.step = 0;
-			sw.stalls = stalls;
-		}
 		sw.rx = rx;
 		sw.tx = tx;
 		sw.rx_moved = now();
+	}
+	if (sw.step && rx - sw.rx_step >= RECOVERED) {
+		say(LOG_NOTICE, "datapath moves again after step %d", sw.step);
+		sw.step = 0;
+		sw.stalls = stalls;
 	}
 	stalled = (stalls >= 0 && sw.stalls >= 0 && stalls > sw.stalls) ||
 		  (sw.rx - sw.rx0 >= 10 && tx - sw.tx >= 5 && now() - sw.rx_moved >= 45);
@@ -1282,6 +1289,7 @@ static int stall_check(void)
 	sw.acted = now();
 	sw.stalls = stalls;
 	sw.rx_moved = now();
+	sw.rx_step = rx;
 	sw.tx = tx;
 	sw.step++;
 	if (sw.step == 1) {
