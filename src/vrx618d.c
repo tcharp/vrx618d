@@ -963,20 +963,23 @@ static void json_err(FILE *f, const char *name, const struct dir_status *d, int 
 	fprintf(f, "}%s", last ? "" : ",");
 }
 
-static unsigned long long net_stat(const char *name)
+/* Returns -1 if the counter cannot be read; a zero in *v is a count of zero. */
+static int net_stat(const char *name, unsigned long long *v)
 {
 	char p[160];
-	unsigned long long v = 0;
+	int ok;
 	FILE *f;
 
+	*v = 0;
 	snprintf(p, sizeof(p), "/sys/class/net/%s/statistics/%s", netdev, name);
 	f = fopen(p, "r");
-	if (f) {
-		if (fscanf(f, "%llu", &v) != 1)
-			v = 0;
-		fclose(f);
-	}
-	return v;
+	if (!f)
+		return -1;
+	ok = fscanf(f, "%llu", v) == 1;
+	fclose(f);
+	if (!ok)
+		*v = 0;
+	return ok ? 0 : -1;
 }
 
 /* "tx stalls" of the datapath driver: how often it saw the chip stop. */
@@ -1283,8 +1286,10 @@ static struct {
 static void stall_reset(void)
 {
 	sw.stalls = dp_stalls();
-	sw.rx = sw.rx0 = sw.rx_step = net_stat("rx_packets");
-	sw.tx = net_stat("tx_packets");
+	/* a counter that cannot be read counts from zero, see stall_check() */
+	net_stat("rx_packets", &sw.rx);
+	net_stat("tx_packets", &sw.tx);
+	sw.rx0 = sw.rx_step = sw.rx;
 	sw.rx_moved = now();
 	sw.acted = 0;
 	sw.step = 0;
@@ -1292,10 +1297,26 @@ static void stall_reset(void)
 
 static int stall_check(void)
 {
-	unsigned long long rx = net_stat("rx_packets"), tx = net_stat("tx_packets");
+	unsigned long long rx, tx;
 	long stalls = dp_stalls();
 	int stalled;
 
+	/* Without the counters there is nothing to judge by this time. A read
+	 * that fails is not a count of zero: taken for one, it would look
+	 * like new packets below, where unsigned numbers are subtracted.
+	 */
+	if (net_stat("rx_packets", &rx) < 0 || net_stat("tx_packets", &tx) < 0)
+		return 0;
+	/* Counters that went back: the interface has been set up anew. All
+	 * that was counted from is counted from here, and a step that was
+	 * taken stays taken.
+	 */
+	if (rx < sw.rx || rx < sw.rx0 || rx < sw.rx_step || tx < sw.tx) {
+		sw.rx = sw.rx0 = sw.rx_step = rx;
+		sw.tx = tx;
+		sw.rx_moved = now();
+		return 0;
+	}
 	if (rx != sw.rx) {
 		sw.rx = rx;
 		sw.tx = tx;
