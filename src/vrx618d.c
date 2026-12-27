@@ -1281,18 +1281,34 @@ static struct {
 	unsigned long long rx_step;	/* when the last step was taken */
 	double rx_moved, acted;
 	int step;
+	int based;			/* the counts above have been read */
 } sw;
+
+/* All that is counted from is counted from here. */
+static void stall_base(unsigned long long rx, unsigned long long tx)
+{
+	sw.rx = sw.rx0 = sw.rx_step = rx;
+	sw.tx = tx;
+	sw.rx_moved = now();
+	sw.based = 1;
+}
 
 static void stall_reset(void)
 {
+	unsigned long long rx, tx;
+
 	sw.stalls = dp_stalls();
-	/* a counter that cannot be read counts from zero, see stall_check() */
-	net_stat("rx_packets", &sw.rx);
-	net_stat("tx_packets", &sw.tx);
-	sw.rx0 = sw.rx_step = sw.rx;
-	sw.rx_moved = now();
 	sw.acted = 0;
 	sw.step = 0;
+	/* The counters of the interface run on from one showtime to the next.
+	 * If they cannot be read now, there is nothing to count from: zero
+	 * would make all that was received before look received on this
+	 * line. The first check that can read them takes them as the base.
+	 */
+	sw.based = 0;
+	sw.rx_moved = now();
+	if (net_stat("rx_packets", &rx) == 0 && net_stat("tx_packets", &tx) == 0)
+		stall_base(rx, tx);
 }
 
 static int stall_check(void)
@@ -1307,14 +1323,12 @@ static int stall_check(void)
 	 */
 	if (net_stat("rx_packets", &rx) < 0 || net_stat("tx_packets", &tx) < 0)
 		return 0;
-	/* Counters that went back: the interface has been set up anew. All
-	 * that was counted from is counted from here, and a step that was
-	 * taken stays taken.
+	/* No base yet, see stall_reset(), or counters that went back: the
+	 * interface has been set up anew. All that was counted from is
+	 * counted from here, and a step that was taken stays taken.
 	 */
-	if (rx < sw.rx || rx < sw.rx0 || rx < sw.rx_step || tx < sw.tx) {
-		sw.rx = sw.rx0 = sw.rx_step = rx;
-		sw.tx = tx;
-		sw.rx_moved = now();
+	if (!sw.based || rx < sw.rx || rx < sw.rx0 || rx < sw.rx_step || tx < sw.tx) {
+		stall_base(rx, tx);
 		return 0;
 	}
 	if (rx != sw.rx) {
