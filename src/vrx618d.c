@@ -1159,6 +1159,21 @@ static int activate(void)
 	return 0;
 }
 
+/* Tells the datapath that the line is in showtime, for a line that has just
+ * come up and for one that is given back to the datapath after a stall alike.
+ * One more try, in case it was a matter of the moment. Returns -1 if the
+ * datapath does not take the line.
+ */
+static int dp_attach(void)
+{
+	if (dp_showtime(1) < 0) {
+		sleep(1);
+		if (dp_showtime(1) < 0)
+			return -1;
+	}
+	return 0;
+}
+
 /* Returns -1 if the datapath does not take the line; then nothing else is
  * done and the line is not up as far as this daemon is concerned.
  */
@@ -1168,12 +1183,8 @@ static int showtime_enter(void)
 	static const unsigned short txerr[6] = { 0x03FF, 0, 0, 0, 0, 0 };
 	static const unsigned short tparm[1] = { 0x0007 };
 
-	/* One more try, in case it was a matter of the moment. */
-	if (dp_showtime(1) < 0) {
-		sleep(1);
-		if (dp_showtime(1) < 0)
-			return -1;
-	}
+	if (dp_attach() < 0)
+		return -1;
 	/* what the vendor's daemon sends at this point; not all may be needed */
 	msg_send(MSG_SHOWTIME_START, start, 2, NULL);
 	msg_send(MSG_TX_ERROR_CONTROL, txerr, 6, NULL);
@@ -1223,7 +1234,9 @@ static void showtime_leave(void)
  * must not stay at step 1 for that, or the next stall, days later, would go
  * straight to step 2.
  *
- * Returns 0, or -1 when the daemon has to end for a restart.
+ * Returns 0, -1 when the daemon has to end for a restart, and 1 when the
+ * datapath did not take the line back in step 1: then the line is where it
+ * is when the datapath refuses it as it comes up, see dp_refused().
  */
 #define MAX_RESTARTS	3
 #define RESTART_WINDOW	(6 * 3600)
@@ -1310,7 +1323,10 @@ static int stall_check(void)
 		    "rx %llu tx %llu): step 1, showtime off and on", stalls, rx, tx);
 		dp_showtime(0);
 		sleep(1);
-		dp_showtime(1);
+		if (dp_attach() < 0) {
+			say(LOG_ERR, "the datapath does not take the line back");
+			return 1;
+		}
 	} else if (restart_allowed()) {
 		say(LOG_ERR, "datapath still stalled: step 2, restarting everything");
 		return -1;
@@ -1321,6 +1337,30 @@ static int stall_check(void)
 		sw.acted = now() + RESTART_PAUSE - 25;
 		sw.step = 1;
 	}
+	return 0;
+}
+
+/* The firmware has the line in showtime and the datapath does not take it:
+ * no packet gets through, so the line is not reported as up. The cure that
+ * is known is the one for a stall, a start afresh with newly loaded drivers,
+ * under the same limit. Up to the limit the datapath is asked again every
+ * DP_RETRY seconds, with all that belongs to a line coming up.
+ *
+ * Returns -1 when the daemon has to end for a restart.
+ */
+static int dp_refused(void)
+{
+	if (restart_allowed()) {
+		say(LOG_ERR, "the line is in showtime, but the datapath "
+		    "does not take it: restarting everything");
+		return -1;
+	}
+	if (!dp_down)
+		say(LOG_ERR, "the line is in showtime, but the datapath "
+		    "does not take it, and %d restarts in the last %d h: "
+		    "asking again every %d s", MAX_RESTARTS,
+		    RESTART_WINDOW / 3600, DP_RETRY);
+	dp_down = 1;
 	return 0;
 }
 
@@ -1558,25 +1598,9 @@ int main(int argc, char **argv)
 			/* showtime, and waiting to try the datapath again */
 			up = 0;
 		} else if (up && !was_up && showtime_enter() < 0) {
-			/* The firmware has the line in showtime and the datapath
-			 * does not take it: no packet gets through, so the line
-			 * is not reported as up. The cure that is known is the
-			 * one for a stall, a start afresh with newly loaded
-			 * drivers, under the same limit. Up to the limit the
-			 * datapath is asked again every DP_RETRY seconds.
-			 */
 			t_dp_fail = now();
-			if (restart_allowed()) {
-				say(LOG_ERR, "the line is in showtime, but the datapath "
-				    "does not take it: restarting everything");
+			if (dp_refused() < 0)
 				goto out;
-			}
-			if (!dp_down)
-				say(LOG_ERR, "the line is in showtime, but the datapath "
-				    "does not take it, and %d restarts in the last %d h: "
-				    "asking again every %d s", MAX_RESTARTS,
-				    RESTART_WINDOW / 3600, DP_RETRY);
-			dp_down = 1;
 			up = 0;
 			t_status = 0;
 		} else if (up && !was_up) {
@@ -1611,9 +1635,24 @@ int main(int argc, char **argv)
 			}
 		}
 		if (up && now() - t_stall >= 5) {
+			int r;
+
 			t_stall = now();
-			if (stall_check() < 0)
+			r = stall_check();
+			if (r < 0)
 				goto out;
+			if (r > 0) {
+				/* The line is taken down as far as this daemon
+				 * is concerned, and from here on it is a line
+				 * in showtime that the datapath has refused.
+				 */
+				showtime_leave();
+				t_dp_fail = now();
+				if (dp_refused() < 0)
+					goto out;
+				up = was_up = 0;
+				t_status = 0;
+			}
 		}
 
 		if (state & (ST_BOOT | ST_RESET)) {
