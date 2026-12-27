@@ -94,6 +94,7 @@ static int fd_cmd = -1, fd_evt = -1;
 static volatile sig_atomic_t stop, resync;
 static unsigned state = ST_NONE;
 static double t_showtime;	/* now() when the line came up */
+static int dp_down;		/* showtime, but the datapath has refused it */
 static unsigned n_showtime, n_activate;
 static char fw_version[64] = "";
 static unsigned short fail_words[12];
@@ -1094,7 +1095,7 @@ static void write_status(void)
 {
 	char tmp[256];
 	FILE *f;
-	int up = state != ST_NONE && (state & ST_SHOWTIME);
+	int up = state != ST_NONE && (state & ST_SHOWTIME) && !dp_down;
 
 	snprintf(tmp, sizeof(tmp), "%s.new", status_path);
 	f = fopen(tmp, "w");
@@ -1104,7 +1105,8 @@ static void write_status(void)
 		"\"state\":\"%s\",\"state_num\":%u,\"fw_state\":\"%05X\",\"up\":%s,\"uptime\":%ld,"
 		"\"activations\":%u,\"showtimes\":%u,\"stalls\":%u,"
 		"\"power_state\":\"%s\",\"power_state_num\":%d,\"atu_c\":{}",
-		fw_version, up ? "Showtime with TC-Layer sync" : state_name(state), up ? 7 : 0,
+		fw_version, up ? "Showtime with TC-Layer sync" :
+		dp_down ? "showtime, datapath failed" : state_name(state), up ? 7 : 0,
 		state == ST_NONE ? 0 : state, up ? "true" : "false",
 		up ? (long)(now() - t_showtime) : 0L, n_activate, n_showtime, n_stall,
 		up ? "L0 - Synchronized" : "L3 - No power", up ? 0 : 3);
@@ -1157,13 +1159,21 @@ static int activate(void)
 	return 0;
 }
 
-static void showtime_enter(void)
+/* Returns -1 if the datapath does not take the line; then nothing else is
+ * done and the line is not up as far as this daemon is concerned.
+ */
+static int showtime_enter(void)
 {
 	static const unsigned short start[2] = { 1, 0 };
 	static const unsigned short txerr[6] = { 0x03FF, 0, 0, 0, 0, 0 };
 	static const unsigned short tparm[1] = { 0x0007 };
 
-	dp_showtime(1);
+	/* One more try, in case it was a matter of the moment. */
+	if (dp_showtime(1) < 0) {
+		sleep(1);
+		if (dp_showtime(1) < 0)
+			return -1;
+	}
 	/* what the vendor's daemon sends at this point; not all may be needed */
 	msg_send(MSG_SHOWTIME_START, start, 2, NULL);
 	msg_send(MSG_TX_ERROR_CONTROL, txerr, 6, NULL);
@@ -1175,6 +1185,7 @@ static void showtime_enter(void)
 	n_showtime++;
 	led("on");
 	say(LOG_NOTICE, "line is up (%u)", n_showtime);
+	return 0;
 }
 
 static void showtime_leave(void)
@@ -1218,6 +1229,7 @@ static void showtime_leave(void)
 #define RESTART_WINDOW	(6 * 3600)
 #define RESTART_PAUSE	3600
 #define RECOVERED	3
+#define DP_RETRY	60
 
 /* Notes this restart; false if there were too many already. */
 static int restart_allowed(void)
@@ -1361,7 +1373,7 @@ static int have_file(const char *p)
 
 int main(int argc, char **argv)
 {
-	double t_status = 0, t_poll = 0, t_ready = 0, t_stall = 0;
+	double t_status = 0, t_poll = 0, t_ready = 0, t_stall = 0, t_dp_fail = 0;
 	int c, was_up = 0, rc = 1;
 	char dir[256], *slash;
 
@@ -1538,8 +1550,37 @@ int main(int argc, char **argv)
 			}
 		}
 		up = !!(state & ST_SHOWTIME);
-		if (up && !was_up) {
-			showtime_enter();
+		if (!up) {
+			dp_down = 0;
+			t_dp_fail = 0;
+		}
+		if (up && !was_up && dp_down && now() - t_dp_fail < DP_RETRY) {
+			/* showtime, and waiting to try the datapath again */
+			up = 0;
+		} else if (up && !was_up && showtime_enter() < 0) {
+			/* The firmware has the line in showtime and the datapath
+			 * does not take it: no packet gets through, so the line
+			 * is not reported as up. The cure that is known is the
+			 * one for a stall, a start afresh with newly loaded
+			 * drivers, under the same limit. Up to the limit the
+			 * datapath is asked again every DP_RETRY seconds.
+			 */
+			t_dp_fail = now();
+			if (restart_allowed()) {
+				say(LOG_ERR, "the line is in showtime, but the datapath "
+				    "does not take it: restarting everything");
+				goto out;
+			}
+			if (!dp_down)
+				say(LOG_ERR, "the line is in showtime, but the datapath "
+				    "does not take it, and %d restarts in the last %d h: "
+				    "asking again every %d s", MAX_RESTARTS,
+				    RESTART_WINDOW / 3600, DP_RETRY);
+			dp_down = 1;
+			up = 0;
+			t_status = 0;
+		} else if (up && !was_up) {
+			dp_down = 0;
 			stall_reset();
 			t_status = 0;
 		} else if (!up && was_up) {
