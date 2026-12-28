@@ -40,7 +40,7 @@ endef
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -D_GNU_SOURCE \
 		-I$(STAGING_DIR)/usr/include/vrx619-dsl \
-		-o $(PKG_BUILD_DIR)/vrx618d $(PKG_BUILD_DIR)/vrx618d.c $(TARGET_LDFLAGS)
+		-o $(PKG_BUILD_DIR)/vrx618d $(PKG_BUILD_DIR)/vrx618d.c $(TARGET_LDFLAGS) -lm
 	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -D_GNU_SOURCE \
 		-I$(STAGING_DIR)/usr/include/vrx619-dsl \
 		-o $(PKG_BUILD_DIR)/vrx618stat $(PKG_BUILD_DIR)/vrx618stat.c $(TARGET_LDFLAGS)

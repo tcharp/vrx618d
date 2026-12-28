@@ -21,6 +21,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -40,6 +41,7 @@
 
 /* Messages that are not in the open header; names are ours. */
 #define MSG_MODEM_STATE_GET	0x0200
+#define MSG_XTSE_STATUS		0x0201	/* word 1 bit 2: the line runs VDSL2 */
 #define MSG_FAIL_REASON		0x0205	/* event when the line fails */
 #define MSG_MODEM_STATE_SET	0x8100
 #define MSG_OPERATOR_CONFIG	0x8106
@@ -57,6 +59,8 @@
 #define MSG_RTX_COUNTERS_DS	0x0A2F	/* retransmission, downstream */
 #define MSG_CHAN_COUNTERS_FE	0x0A0B
 #define MSG_SELECTED_PROFILE	0x03CD
+#define MSG_RA_MODE_US		0x03D9	/* rate adaptation mode as in G.997.1 */
+#define MSG_RA_MODE_DS		0x03DB
 #define MSG_TEST_PARAMS_EVT	0x035B	/* event: values measured by the other end */
 #define MSG_OLR_STATS_US	0x035F
 #define MSG_RTX_PM_DS		0x0A0C	/* retransmission, receiving side here */
@@ -727,6 +731,9 @@ struct dir_status {
 	unsigned mineftr;		/* kbit/s, 0 = not known */
 	int dp_zero;			/* all data path counters are 0 */
 	int bitswap;			/* bit swaps were carried out */
+	unsigned snr_mode;		/* ACTSNRMODE of G.997.1, 0 = not known */
+	unsigned tones;			/* subcarriers in use, 0 = not known */
+	unsigned ra_mode;		/* RA-MODE of G.997.1, 0 = not known */
 };
 
 static unsigned u32(const unsigned short *w, unsigned i)
@@ -820,6 +827,7 @@ static void read_dir(struct dir_status *d, int downstream)
 {
 	unsigned short req[2], a[MAX_WORDS];
 	unsigned ch;
+	int n;
 
 	memset(d, 0, sizeof(*d));
 	req[0] = 0x000E;
@@ -836,13 +844,29 @@ static void read_dir(struct dir_status *d, int downstream)
 		d->retx = d->net_rate != 0;
 	}
 	req[0] = 0x002A;
-	if (msg_send(downstream ? MSG_LINE_STATUS_DS : MSG_LINE_STATUS_US, req, 1, a) >= 16) {
+	n = msg_send(downstream ? MSG_LINE_STATUS_DS : MSG_LINE_STATUS_US, req, 1, a);
+	if (n >= 16) {
 		d->latn = a[0];
 		d->satn = a[1];
 		d->snr = (short)a[2];
 		d->actatp = (short)a[5];
 		d->attndr = u32(a, 6);
+		/* Word 4 is ACTSNRMODE and word 17 the number of subcarriers
+		 * in use: both as the vendor's daemon showed them on the same
+		 * line (mode 1, and ACTPS = ACTATP over the band of that many
+		 * subcarriers, within 0.05 dB in both directions).
+		 */
+		d->snr_mode = a[4];
+		if (n >= 36)
+			d->tones = a[17];
 	}
+	/* One word. The lower number is taken for the upstream as with the
+	 * other pairs of messages; the two could not be told apart, both
+	 * were 3 on the line they were read on, as with the vendor's daemon.
+	 */
+	req[0] = 0x0002;
+	if (msg_send(downstream ? MSG_RA_MODE_DS : MSG_RA_MODE_US, req, 1, a) >= 2 && !msg_ret)
+		d->ra_mode = a[0];
 	/* near end counters describe the downstream, far end ones the upstream */
 	req[0] = downstream ? 0x0070 : 0x004C;
 	/* words 0-1 the time, 2-11 the five counters of the running interval,
@@ -910,27 +934,61 @@ static void read_dir(struct dir_status *d, int downstream)
 		d->bitswap = 1;
 }
 
-static const char *profile_name(void)
+/*
+ * What the handshake selected, message 0x03CD. Its words are those of
+ * ACK_HS_SelectedProfileVDSL2Get in the open headers of the VRX518 driver:
+ * word 0 vectoring (bit 0 G.993.5 in both directions, bit 1 downstream
+ * only), word 1 the profile, words 2 and 3 the upstream band 0 of Annex A,
+ * word 4 that of Annex B and word 5 that of Annex C. The profile was
+ * checked on lines with 17a and 35b, the rest on one vectored line of
+ * Annex B.
+ */
+struct line_mode {
+	const char *profile;	/* NULL: not known */
+	int vector;		/* 0 none, 1 downstream, 2 both directions, -1 not known */
+	char annex;		/* 'A', 'B', 'C', 0: not known */
+	int vdsl2;
+};
+
+static void mode_read(struct line_mode *m)
 {
 	static const char *const names[] = { "8a", "8b", "8c", "8d", "12a", "12b", "17a", "30a", "35b" };
 	unsigned short req = 0x000C, a[MAX_WORDS];
 	unsigned i;
+	int n;
 
-	if (msg_send(MSG_SELECTED_PROFILE, &req, 1, a) < 4)
-		return NULL;
-	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-		if (a[1] & (1u << i))
-			return names[i];
-	return NULL;
+	memset(m, 0, sizeof(*m));
+	m->vector = -1;
+	n = msg_send(MSG_SELECTED_PROFILE, &req, 1, a);
+	if (n >= 4) {
+		for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+			if (a[1] & (1u << i)) {
+				m->profile = names[i];
+				break;
+			}
+		m->vector = a[0] & 1 ? 2 : a[0] & 2 ? 1 : 0;
+	}
+	if (n >= 12)
+		m->annex = a[2] | a[3] ? 'A' : a[4] ? 'B' : a[5] ? 'C' : 0;
+	req = 0x0004;
+	if (msg_send(MSG_XTSE_STATUS, &req, 1, a) >= 4 && !msg_ret)
+		m->vdsl2 = !!(a[1] & 0x0004);
 }
 
-static void json_dir(FILE *f, const char *name, const struct dir_status *d)
+/* vector: what is known about vectoring in this direction, -1 nothing */
+static void json_dir(FILE *f, const char *name, const struct dir_status *d, int vector,
+		     double spacing)
 {
+	static const char *const ra[] = { "Manual", "At initialization", "Dynamic", "Dynamic with SOS" };
+
 	/* rates in bit/s; a 64 bit product, and no "0000" for a rate of 0 */
 	fprintf(f, "\"%s\":{\"data_rate\":%llu,\"actual_data_rate\":%llu,\"inp\":%.1f,"
 		"\"latn\":%.1f,\"satn\":%.1f,\"snr\":%.1f,\"actatp\":%.1f,\"attndr\":%u",
 		name, d->net_rate * 1000ULL, d->act_rate * 1000ULL, d->inp / 10.0, d->latn / 10.0, d->satn / 10.0,
 		d->snr / 10.0, d->actatp / 10.0, d->attndr);
+	/* the mean transmit PSD over the subcarriers in use, dBm/Hz */
+	if (d->tones)
+		fprintf(f, ",\"actps\":%.1f", d->actatp / 10.0 - 10 * log10(d->tones * spacing));
 	if (d->mineftr)
 		fprintf(f, ",\"mineftr\":%llu", d->mineftr * 1000ULL);
 	if (d->retx)
@@ -938,6 +996,13 @@ static void json_dir(FILE *f, const char *name, const struct dir_status *d)
 		fprintf(f, ",\"retx\":true,\"interleave_delay\":%u", d->delay * 10);
 	if (d->bitswap)
 		fputs(",\"bitswap\":true", f);
+	if (vector >= 0)
+		fprintf(f, ",\"vector\":%s", vector ? "true" : "false");
+	/* 1: virtual noise is not in use; 2 to 4: one of its kinds is */
+	if (d->snr_mode >= 1 && d->snr_mode <= 4)
+		fprintf(f, ",\"virtual_noise\":%s", d->snr_mode > 1 ? "true" : "false");
+	if (d->ra_mode >= 1 && d->ra_mode <= 4)
+		fprintf(f, ",\"ra_mode\":\"%s\",\"ra_mode_num\":%u", ra[d->ra_mode - 1], d->ra_mode - 1);
 	fputs("},", f);
 }
 
@@ -1041,19 +1106,41 @@ static void json_raw(FILE *f)
 }
 
 /* Counters of the changes of the bit allocation while the line is up: word 0
- * requested, word 2 rejected, word 3 carried out bit swaps.
+ * requested, word 2 rejected, word 3 carried out bit swaps, checked against
+ * the vendor's daemon. The words behind them are named as in
+ * ACK_OLR_DS_StatsGet of the open headers of the VRX518 driver, whose first
+ * four words are these: 4 bit swaps that timed out, then SOS (5 requested,
+ * 7 rejected, 8 done, 9 timed out) and SRA (10, 12, 13, 14). All of those
+ * were 0 on the lines seen so far.
  */
+static void olr_dir(FILE *f, const char *name, const unsigned short *w, int n)
+{
+	fprintf(f, "\"%s\":{\"bitswap\":{\"requested\":%u,\"executed\":%u,\"rejected\":%u",
+		name, w[0], w[3], w[2]);
+	if (n >= 30)
+		fprintf(f, ",\"timeout\":%u},"
+			"\"sra\":{\"requested\":%u,\"executed\":%u,\"rejected\":%u,\"timeout\":%u},"
+			"\"sos\":{\"requested\":%u,\"executed\":%u,\"rejected\":%u,\"timeout\":%u}}",
+			w[4], w[10], w[13], w[12], w[14], w[5], w[8], w[7], w[9]);
+	else
+		fputs("}}", f);
+}
+
 static void json_olr(FILE *f)
 {
 	static const unsigned short req[1] = { 0x0022 };
 	unsigned short ds[MAX_WORDS], us[MAX_WORDS];
+	int nd, nu;
 
-	if (msg_send(MSG_OLR_STATS_DS, req, 1, ds) < 8 ||
-	    msg_send(MSG_OLR_STATS_US, req, 1, us) < 8)
+	nd = msg_send(MSG_OLR_STATS_DS, req, 1, ds);
+	nu = msg_send(MSG_OLR_STATS_US, req, 1, us);
+	if (nd < 8 || nu < 8)
 		return;
-	fprintf(f, ",\"olr\":{\"downstream\":{\"bitswap\":{\"requested\":%u,\"executed\":%u,\"rejected\":%u}},"
-		"\"upstream\":{\"bitswap\":{\"requested\":%u,\"executed\":%u,\"rejected\":%u}}}",
-		ds[0], ds[3], ds[2], us[0], us[3], us[2]);
+	fputs(",\"olr\":{", f);
+	olr_dir(f, "downstream", ds, nd);
+	fputc(',', f);
+	olr_dir(f, "upstream", us, nu);
+	fputc('}', f);
 }
 
 /*
@@ -1093,6 +1180,28 @@ static void json_temp(FILE *f)
 		fprintf(f, ",\"temperature\":{%s}", cache);
 }
 
+/* The version of the PMI driver as it names itself, NULL if it does not. */
+static const char *drv_version(void)
+{
+	static char v[64];
+	static int asked;
+	struct dsl_pmi_ioctl_drv_version_s d;
+	unsigned i;
+
+	if (!asked) {
+		asked = 1;
+		memset(&d, 0, sizeof(d));
+		d.cntrl.nlength = sizeof(d);
+		if (ioctl(fd_cmd, FIO_DSL_PMI_DRV_VERSION_GET, &d) >= 0 && !d.cntrl.nerror) {
+			d.versionstr[sizeof(d.versionstr) - 1] = '\0';
+			for (i = 0; d.versionstr[i]; i++)
+				v[i] = d.versionstr[i] < 0x20 || d.versionstr[i] == '"' ||
+				       d.versionstr[i] == '\\' ? ' ' : d.versionstr[i];
+		}
+	}
+	return v[0] ? v : NULL;
+}
+
 /* Writes the status file. In showtime the values are read from the firmware. */
 static void write_status(void)
 {
@@ -1104,11 +1213,14 @@ static void write_status(void)
 	f = fopen(tmp, "w");
 	if (!f)
 		return;
-	fprintf(f, "{\"api_version\":\"vrx618d 1\",\"firmware_version\":\"%s\",\"chipset\":\"VRX618/VRX619\","
-		"\"state\":\"%s\",\"state_num\":%u,\"fw_state\":\"%05X\",\"up\":%s,\"uptime\":%ld,"
+	fprintf(f, "{\"api_version\":\"vrx618d 1\",\"firmware_version\":\"%s\",\"chipset\":\"VRX618/VRX619\",",
+		fw_version);
+	if (drv_version())
+		fprintf(f, "\"driver_version\":\"%s\",", drv_version());
+	fprintf(f, "\"state\":\"%s\",\"state_num\":%u,\"fw_state\":\"%05X\",\"up\":%s,\"uptime\":%ld,"
 		"\"activations\":%u,\"showtimes\":%u,\"stalls\":%u,"
 		"\"power_state\":\"%s\",\"power_state_num\":%d,\"atu_c\":{}",
-		fw_version, up ? "Showtime with TC-Layer sync" :
+		up ? "Showtime with TC-Layer sync" :
 		dp_down ? "showtime, datapath failed" : state_name(state), up ? 7 : 0,
 		state == ST_NONE ? 0 : state, up ? "true" : "false",
 		up ? (long)(now() - t_showtime) : 0L, n_activate, n_showtime, n_stall,
@@ -1123,17 +1235,29 @@ static void write_status(void)
 	}
 	if (up) {
 		struct dir_status ds, us;
-		const char *p = profile_name();
+		struct line_mode m;
+		double spacing;
 
+		mode_read(&m);
+		/* subcarrier spacing in Hz */
+		spacing = m.profile && !strcmp(m.profile, "30a") ? 8625 : 4312.5;
 		read_dir(&ds, 1);
 		read_dir(&us, 0);
 		rtx_poll();
-		if (p)
+		/* Octet 8 of the XTSE of G.997.1 has a bit for VDSL2 in each
+		 * region; the region is the annex of the upstream band 0.
+		 */
+		if (m.vdsl2 && m.annex)
+			fprintf(f, ",\"xtse\":[0,0,0,0,0,0,0,%u],\"annex\":\"%c\"",
+				1u << (m.annex - 'A'), m.annex);
+		if (m.profile)
 			fprintf(f, ",\"standard\":\"G.993.2\",\"profile\":\"%s\","
-				"\"mode\":\"G.993.2 (VDSL2, Profile %s)\"", p, p);
+				"\"mode\":\"G.993.2 (VDSL2, Profile %s%s)\"", m.profile, m.profile,
+				m.vector == 2 ? ", with down- and upstream vectoring" :
+				m.vector == 1 ? ", with downstream vectoring" : "");
 		fputc(',', f);
-		json_dir(f, "downstream", &ds);
-		json_dir(f, "upstream", &us);
+		json_dir(f, "downstream", &ds, m.vector < 0 ? -1 : m.vector > 0, spacing);
+		json_dir(f, "upstream", &us, m.vector < 0 ? -1 : m.vector == 2, spacing);
 		fputs("\"errors\":{", f);
 		json_err(f, "near", &ds, 0, 0);
 		json_err(f, "far", &us, 1, 1);

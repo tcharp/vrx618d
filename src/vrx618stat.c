@@ -413,6 +413,12 @@ static int farend(void)
 	if (n >= 8) {
 		putchar(',');
 		print_bytes("system_vendor_id", a, 8, 0);
+		/* the same four letters as in the vendor id */
+		for (i = 0; i < 4; i++)
+			code[i] = (a[1 + i / 2] >> (8 * (i & 1))) & 0x7f;
+		for (i = 0; i < sizeof(vendors) / sizeof(vendors[0]); i++)
+			if (!strcmp(code, vendors[i].code))
+				printf(",\"system_vendor\":\"%s\"", vendors[i].name);
 	}
 	n = msg(0x033D, 0, 0x10, a);
 	if (n >= 16) {
