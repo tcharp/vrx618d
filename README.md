@@ -39,9 +39,16 @@ the firmware, other VDSL2 profiles, lines without vectoring, and ADSL. The
 datapath of the kernel drivers is PTM only, so ADSL with ATM cannot carry
 data whatever this daemon does.
 
-Known gaps: QLN and HLOG of the upstream direction are not shown. The line
-cannot be taken down with an orderly L3 request; stopping the service drops
-it.
+A known gap of this daemon: QLN and HLOG of the upstream direction are not
+shown. A vendor's daemon gets them from the same firmware on the same line;
+why this one does not is not found yet.
+
+A limit of the firmware, not of this daemon: there is no orderly L3 request
+before a line is taken down. The message the VRX518 has for it is in the
+message table of none of the ten versions of the firmware that were looked
+at, 12.3 to 12.9.1.2.1.6, and AVM's daemon answers its own command for it
+with an error on this chip. So to the other end a line that is taken down
+looks like a line that was lost, whichever daemon does it.
 
 ## What it needs
 
