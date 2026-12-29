@@ -3,6 +3,8 @@
  * vrx618stat - reads values of a VRX618/VRX619 line which are too big or too
  * rarely needed for the status file of vrx618d, and prints them as JSON.
  *
+ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
+ *
  * It only sends read messages through the PMI driver and can run next to
  * vrx618d: the driver handles one message at a time.
  *

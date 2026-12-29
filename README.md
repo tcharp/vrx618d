@@ -120,4 +120,6 @@ GRX350 and GRX550.
 
 ## Licence
 
+Copyright (C) 2026 Marc Torlo <github@torlo.de>
+
 GPL-2.0-only, see `COPYING`.

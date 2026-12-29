@@ -1,5 +1,6 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Marc Torlo <github@torlo.de>
 
 START=22
 STOP=10

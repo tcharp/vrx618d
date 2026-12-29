@@ -1,5 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Marc Torlo <github@torlo.de>
 #
 # Loads the drivers afresh and starts the daemon. The PMI driver takes its
 # setup only once after it was loaded, so every start begins with unloading.

@@ -2,6 +2,8 @@
 /*
  * vrx618d - control daemon for the MaxLinear VRX618/VRX619 DSL chips
  *
+ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
+ *
  * Brings a DSL line up and keeps it up, using nothing but the ioctl
  * interface of the open PMI driver (drv_dsl_pmi_interface.h):
  *

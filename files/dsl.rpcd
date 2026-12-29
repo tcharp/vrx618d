@@ -1,5 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Marc Torlo <github@torlo.de>
 #
 # ubus object "dsl" for rpcd, in the shape of the one the Lantiq DSL daemon
 # registers, so that luci-mod-dsl and other consumers work unchanged.
