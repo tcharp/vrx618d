@@ -31,7 +31,7 @@ This runs on one kind of device and has seen one line:
 
 - DrayTek Vigor166 (GRX350 with a VRX618), Linux 6.18, OpenWrt target
   `intel-mips/xrx500`
-- firmware 12.9.1.2.1.6
+- firmware 12.9.1.2.1.8, and 12.9.1.2.1.6 before it
 - VDSL2 profile 35b with vectoring
 
 Not tested: the VRX619 (FRITZ!Box 7590 AX, for example), other versions of
@@ -45,10 +45,10 @@ why this one does not is not found yet.
 
 A limit of the firmware, not of this daemon: there is no orderly L3 request
 before a line is taken down. The message the VRX518 has for it is in the
-message table of none of the ten versions of the firmware that were looked
-at, 12.3 to 12.9.1.2.1.6, and AVM's daemon answers its own command for it
-with an error on this chip. So to the other end a line that is taken down
-looks like a line that was lost, whichever daemon does it.
+message table of none of the eleven versions of the firmware that were
+looked at, 12.3 to 12.9.1.2.1.8, and AVM's daemon answers its own command
+for it with an error on this chip. So to the other end a line that is taken
+down looks like a line that was lost, whichever daemon does it.
 
 ## What it needs
 
