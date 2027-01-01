@@ -39,9 +39,11 @@ the firmware, other VDSL2 profiles, lines without vectoring, and ADSL. The
 datapath of the kernel drivers is PTM only, so ADSL with ATM cannot carry
 data whatever this daemon does.
 
-A known gap of this daemon: QLN and HLOG of the upstream direction are not
-shown. A vendor's daemon gets them from the same firmware on the same line;
-why this one does not is not found yet.
+QLN and HLOG of the upstream direction are measured by the other end, and the
+firmware fetches them only right after the line came up. This takes about
+11 s, and the daemon sends nothing to the firmware until they are there, for
+20 s at most. The status file says that the line is up only after that; data
+passes before.
 
 A limit of the firmware, not of this daemon: there is no orderly L3 request
 before a line is taken down. The message the VRX518 has for it is in the

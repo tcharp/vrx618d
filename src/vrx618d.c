@@ -123,14 +123,15 @@ static unsigned n_fail_words, n_stall;
  */
 #define US_GROUPS	512
 #define US_KINDS	3	/* 0 HLOG, 1 QLN, 2 SNR */
-#define SNR_FIRST	120	/* s after the line came up: not there earlier */
-#define SNR_AGAIN	900
+#define US_QUIET	20	/* s at most in which nothing is sent, see us_quiet() */
+#define SNR_RETRY	120	/* s between two requests while there is no SNR */
+#define SNR_AGAIN	900	/* and once there is one */
 
 static const char *us_path = "/var/run/vrx618/upstream_params";
 static short us_val[US_KINDS][US_GROUPS];
 static unsigned us_have;	/* bit per kind: a whole set has arrived */
 static double t_snr_req;
-static int us_retry;		/* HLOG and QLN may be asked for once more */
+static int us_wait;		/* HLOG and QLN have been asked for, the line just came up */
 
 static void say(int prio, const char *fmt, ...)
 {
@@ -476,6 +477,18 @@ static void us_forget(void)
 {
 	us_have = 0;
 	unlink(us_path);
+}
+
+/*
+ * The firmware fetches HLOG and QLN only right after the line came up, which
+ * takes about 11 s. What is sent to it in this time can make it give up: it
+ * then says that there are none, and says so again until the line comes up
+ * the next time. So nothing is sent until both are there, or for US_QUIET
+ * seconds. The events are still taken, a line that goes down is seen.
+ */
+static int us_quiet(void)
+{
+	return us_wait && (us_have & 3) != 3 && now() - t_showtime < US_QUIET;
 }
 
 static const char *const us_name[] = { "HLOG", "QLN", "SNR" };
@@ -1320,8 +1333,8 @@ static int showtime_enter(void)
 	msg_send(MSG_TEST_PARAMS_REQUEST, tparm, 1, NULL);
 	t_showtime = now();
 	acc_forget();
-	t_snr_req = now() + SNR_FIRST - SNR_AGAIN;
-	us_retry = 1;
+	t_snr_req = now() + US_QUIET - SNR_RETRY;	/* not before US_QUIET */
+	us_wait = 1;
 	n_showtime++;
 	led("on");
 	say(LOG_NOTICE, "line is up (%u)", n_showtime);
@@ -1701,8 +1714,8 @@ int main(int argc, char **argv)
 		takeover_restore();
 		acc_forget();
 		stall_reset();
-		us_retry = 0;
-		t_snr_req = now() - SNR_FIRST + 5;
+		us_wait = 0;
+		t_snr_req = now() - SNR_RETRY + 5;
 		was_up = 1;
 		led("on");
 		say(LOG_NOTICE, "took over the line in showtime, up for %ld s",
@@ -1743,7 +1756,7 @@ int main(int argc, char **argv)
 		drain_events(250);
 		if (stop)
 			break;
-		if (now() - t_poll >= 1) {
+		if (!(was_up && us_quiet()) && now() - t_poll >= 1) {
 			t_poll = now();
 			if (state_get() < 0) {
 				say(LOG_ERR, "the firmware does not answer any more");
@@ -1773,23 +1786,24 @@ int main(int argc, char **argv)
 			t_status = 0;
 		}
 		was_up = up;
+		if (up && us_quiet())
+			continue;
 		/* The SNR of the upstream is not there when the line comes up,
 		 * and it changes: ask for it after a while and now and then.
 		 */
-		if (up && now() - t_snr_req >= ((us_have & 4) ? SNR_AGAIN : SNR_FIRST)) {
+		if (up && now() - t_snr_req >= ((us_have & 4) ? SNR_AGAIN : SNR_RETRY)) {
 			static const unsigned short snr[1] = { 0x0004 };
 
 			t_snr_req = now();
 			msg_send(MSG_TEST_PARAMS_REQUEST, snr, 1, NULL);
 		}
-		/* HLOG and QLN come once, right after the line came up. The
-		 * vendor's daemon asks again after some seconds; so does this
-		 * one if they have not arrived.
+		/* The vendor's daemon asks again for HLOG and QLN after some
+		 * seconds; so does this one if they have not arrived.
 		 */
-		if (up && us_retry && now() - t_showtime >= 12) {
+		if (up && us_wait) {
 			static const unsigned short hq[1] = { 0x0003 };
 
-			us_retry = 0;
+			us_wait = 0;
 			if ((us_have & 3) != 3) {
 				say(LOG_INFO, "upstream HLOG/QLN not complete (%X), asking again", us_have);
 				msg_send(MSG_TEST_PARAMS_REQUEST, hq, 1, NULL);
