@@ -1347,8 +1347,8 @@ static void showtime_leave(void)
 
 /*
  * The datapath can stop moving packets while the line stays in showtime:
- * the driver then logs "tx stall" and restarts the chip's datapath firmware,
- * which was seen not to help. Two signs are watched here: the driver's own
+ * the driver then logs the state of its rings, once for each stall, and
+ * leaves the cure to others. Two signs are watched here: the driver's own
  * stall counter, and packets being sent for a while with none received
  * although some had been received before.
  *
